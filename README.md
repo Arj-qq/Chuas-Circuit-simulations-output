@@ -1,132 +1,308 @@
 import numpy as np
 import pandas as pd
+from pathlib import Path
 from scipy.integrate import solve_ivp
 
-# 1. System Parameters
-REGIMES = {
-    'periodic': 7.5,
-    'single_scroll': 8.5,
-    'double_scroll': 10.5
-}
-BETA = 100/7
-M0 = -8/7
-M1 = -5/7
-DT = 0.01  # Time step size for your LLM sequence generation and for bennettin renormalization
-N_CONTEXT = 150      # Number of recorded trajectory points 100 * DT = 1 time unit of context, may change less or more based of more readings i do not sure, 100 seems safe.
-T_BURN = 200.0       # warm up period get it runnin
-T_MAX = 400.0        # LLE averaging horizon
-D0 = 1e-6            # Benettin separation (well above integrator noise; hopefully)
-RTOL, ATOL = 1e-10, 1e-12
-INIT_STATE = [0.1, 0.1, 0.1]
-LLE_CHAOS_THRESHOLD = 0.01  # LLE below this is treated as non-chaotic 
+# ============================================================
+# 1. SETTINGS
+# ============================================================
 
-# function for Chua's Diode
+# Proposed regime labels. Verify these using the resulting
+# trajectories and Lyapunov estimates before reporting them.
+REGIMES = {
+    "periodic": 7.5,
+    "single_scroll": 8.5,
+    "double_scroll": 10.5,
+}
+
+BETA = 100 / 7
+M0 = -8 / 7
+M1 = -5 / 7
+
+DT = 0.01
+N_CONTEXT = 100
+N_FORECAST = 100
+N_TOTAL = N_CONTEXT + N_FORECAST
+
+T_BURN = 100.0
+T_MAX = 400.0
+D0 = 1e-6
+
+RTOL = 1e-10
+ATOL = 1e-12
+INIT_STATE = [0.1, 0.1, 0.1]
+
+LLE_CHAOS_THRESHOLD = 0.01
+INT_SCALE = 1000
+
+OUTPUT_DIR = Path("chua_research_outputs")
+OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+
+
+# ============================================================
+# 2. CHUA'S CIRCUIT
+# ============================================================
+
 def chua_diode(x):
-    return M1 * x + 0.5 * (M0 - M1) * (np.abs(x + 1) - np.abs(x - 1))
+    return (
+        M1 * x
+        + 0.5 * (M0 - M1)
+        * (np.abs(x + 1) - np.abs(x - 1))
+    )
+
 
 def chua_system(t, state, alpha):
     x, y, z = state
+
     dxdt = alpha * (y - x - chua_diode(x))
     dydt = x - y + z
     dzdt = -BETA * y
+
     return [dxdt, dydt, dzdt]
- 
- 
+
+
 def integrate(state, t0, t1, alpha):
-    sol = solve_ivp(chua_system, (t0, t1), state, args=(alpha,),
-                    method='DOP853', rtol=RTOL, atol=ATOL)
-    if sol.status != 0:
-        raise RuntimeError(f"Integration failed at t={t0} (alpha={alpha}): {sol.message}")
-    return sol.y[:, -1]
- 
- 
-# 2.  Two-Trajectory LLE Estimation Method using benettin method
-def compute_lle_and_trajectory(alpha, t_max=T_MAX, dt=DT, d0=D0):
-    # Pre-integrate to shed transient behavior
+    sol = solve_ivp(
+        chua_system,
+        (t0, t1),
+        state,
+        args=(alpha,),
+        method="DOP853",
+        rtol=RTOL,
+        atol=ATOL,
+    )
+
+    if not sol.success:
+        raise RuntimeError(
+            f"Integration failed for alpha={alpha}: {sol.message}"
+        )
+
+    final_state = sol.y[:, -1]
+
+    if not np.all(np.isfinite(final_state)):
+        raise RuntimeError(
+            f"Non-finite state encountered for alpha={alpha}."
+        )
+
+    return final_state
+
+
+# ============================================================
+# 3. GENERATE 200 POINTS AND ESTIMATE THE LARGEST LYAPUNOV
+#    EXPONENT USING A RENORMALIZED SHADOW TRAJECTORY
+# ============================================================
+
+def compute_lle_and_trajectory(alpha):
+    # Remove initial transients.
     state1 = integrate(INIT_STATE, 0.0, T_BURN, alpha)
- 
-    # Shadow trajectory displaced by d0
-    state2 = state1 + np.array([d0, 0.0, 0.0])
- 
-    n_steps = int(round(t_max / dt))
+
+    # Nearby shadow trajectory.
+    state2 = state1 + np.array([D0, 0.0, 0.0])
+
+    n_steps = int(round(T_MAX / DT))
+
+    if n_steps < N_TOTAL:
+        raise ValueError(
+            "T_MAX / DT must provide at least 200 recorded points."
+        )
+
     lyap_sum = 0.0
-    curr_t = 0.0
     trajectory_points = []
- 
+
     for step in range(n_steps):
-        # Record the first N_CONTEXT points after burn-in as the prompt context
-        if step < N_CONTEXT:
+        # Save the first 200 states after burn-in.
+        # Rows 1–100: history.
+        # Rows 101–200: future reference.
+        if step < N_TOTAL:
             trajectory_points.append(state1.copy())
- 
-        state1 = integrate(state1, curr_t, curr_t + dt, alpha)
-        state2 = integrate(state2, curr_t, curr_t + dt, alpha)
- 
-        d1 = np.linalg.norm(state1 - state2)
-        if d1 == 0:
-            raise RuntimeError("Trajectories coincided exactly; increase d0.")
- 
-        lyap_sum += np.log(d1 / d0)
- 
-        # Renormalize the shadow trajectory back to distance d0 along the separation direction
-        state2 = state1 + (d0 / d1) * (state2 - state1)
-        curr_t += dt
- 
-    # LLE = total log-growth / total elapsed time (n_steps * dt == t_max)
-    lle = lyap_sum / (n_steps * dt)
-    return lle, np.array(trajectory_points)
- 
- 
-# 3. Process Regimes and import the data.
+
+        t0 = T_BURN + step * DT
+        t1 = T_BURN + (step + 1) * DT
+
+        state1 = integrate(state1, t0, t1, alpha)
+        state2 = integrate(state2, t0, t1, alpha)
+
+        separation = state2 - state1
+        distance = np.linalg.norm(separation)
+
+        if not np.isfinite(distance) or distance <= 0:
+            raise RuntimeError(
+                "Invalid shadow-trajectory separation. "
+                "Check D0 and integration settings."
+            )
+
+        lyap_sum += np.log(distance / D0)
+
+        # Reset separation while preserving its direction.
+        state2 = state1 + (D0 / distance) * separation
+
+    lle = lyap_sum / (n_steps * DT)
+    trajectory = np.asarray(trajectory_points)
+
+    if trajectory.shape != (N_TOTAL, 3):
+        raise RuntimeError(
+            f"Expected a (200, 3) trajectory, got {trajectory.shape}."
+        )
+
+    return lle, trajectory
+
+
+# ============================================================
+# 4. GENERALIZED PROMPT
+#    The same wording is used for every regime and model.
+# ============================================================
+
+def build_prompt(history_csv):
+    return f"""You are given 100 consecutive observations of a three-variable numerical time series.
+
+Each row contains X, Y, and Z measured at the same time. Rows are listed in chronological order, with a constant sampling interval of 0.01 system time units. The values have been multiplied by 1000 and rounded to integers.
+
+Task:
+Forecast the next 100 consecutive observations immediately after the final supplied row. Forecast all three variables, X, Y, and Z, for every observation.
+
+Requirements:
+- Use only the numerical history supplied below.
+- Do not use external tools, browsing, or code execution.
+- Keep your forecasts in the same scaled units as the supplied history.
+- Return integer predictions.
+- Return exactly 100 forecast rows.
+- The first forecast row must represent the observation immediately after the final history row.
+- Do not repeat any history rows as part of the output.
+- Return only CSV text with the header X,Y,Z.
+- Do not include row numbers, timestamps, explanations, or Markdown formatting.
+
+BEGIN HISTORY
+{history_csv.strip()}
+END HISTORY
+"""
+
+
+# ============================================================
+# 5. PROCESS EACH REGIME AND EXPORT FILES
+# ============================================================
+
 for name, alpha in REGIMES.items():
-    print(f"Processing and exporting files for {name} regime (alpha={alpha})...")
-    lle, prompt_data = compute_lle_and_trajectory(alpha)
- 
-    # Keep the signed LLE. Only the Lyapunov time is undefined for non-chaotic regimes.
-    if lle < LLE_CHAOS_THRESHOLD:
-        lyap_time = float('inf')
-        steps_limit = float('inf')
+    print(f"\nProcessing {name}: alpha={alpha}")
+
+    regime_dir = OUTPUT_DIR / name
+    regime_dir.mkdir(parents=True, exist_ok=True)
+
+    lle, trajectory = compute_lle_and_trajectory(alpha)
+
+    # Preserve original simulation values.
+    df_raw = pd.DataFrame(
+        trajectory,
+        columns=["X", "Y", "Z"],
+    )
+
+    df_raw.to_csv(
+        regime_dir / "all_200_full_precision.csv",
+        index=False,
+        float_format="%.17g",
+    )
+
+    # Integer representation used for both the LLM and scoring.
+    scaled_values = np.rint(
+        trajectory * INT_SCALE
+    ).astype(np.int64)
+
+    df_scaled = pd.DataFrame(
+        scaled_values,
+        columns=["X", "Y", "Z"],
+    )
+
+    df_history = df_scaled.iloc[:N_CONTEXT].copy()
+    df_reference = df_scaled.iloc[N_CONTEXT:N_TOTAL].copy()
+
+    # Complete 200-point dataset in scaled units.
+    df_scaled.to_csv(
+        regime_dir / "all_200_integer.csv",
+        index=False,
+    )
+
+    # Give only this history to the LLM.
+    history_csv = df_history.to_csv(index=False)
+
+    (regime_dir / "history_first_100.csv").write_text(
+        history_csv,
+        encoding="utf-8",
+    )
+
+    # Keep this file for your residual calculator.
+    df_reference.to_csv(
+        regime_dir / "reference_next_100.csv",
+        index=False,
+    )
+
+    # Full-precision future retained for additional analysis.
+    df_raw.iloc[N_CONTEXT:N_TOTAL].to_csv(
+        regime_dir / "reference_next_100_full_precision.csv",
+        index=False,
+        float_format="%.17g",
+    )
+
+    # Prompt already contains the correct first 100 points.
+    complete_prompt = build_prompt(history_csv)
+
+    (regime_dir / "llm_prompt.txt").write_text(
+        complete_prompt,
+        encoding="utf-8",
+    )
+
+    # One Lyapunov time is a characteristic divergence timescale,
+    # not a maximum possible forecasting horizon.
+    if lle > LLE_CHAOS_THRESHOLD:
+        lyapunov_time = 1.0 / lle
+        steps_per_lyapunov_time = lyapunov_time / DT
+        classification = "Above selected positive-LLE threshold"
     else:
-        lyap_time = 1.0 / lle
-        steps_limit = lyap_time / DT
- 
-    print(f"  LLE = {lle:+.4f}  |  Lyapunov time = {lyap_time:.2f}  |  horizon steps = {steps_limit:.1f}")
- 
-    # File A: Save isolated Lyapunov metrics for just this specific regime
-    DECIMAL_PLACES = 4   # <<< NEW: named constants so the metrics file can record them
-    INT_SCALE = 1000.     # <<< NEW
- 
-    metrics_data = [{
-        'Regime': name,
-        'Alpha': alpha,
-        # <<< CHANGED: renamed from 'LLE' so the column says what it is and its units
-        'Largest_Lyapunov_Exponent_per_time_unit': round(lle, 4),
-        'Lyapunov_Time_SystemUnits': round(lyap_time, 2) if lyap_time != float('inf') else 'Infinite',
-        'Max_Predictable_Steps_Horizon': round(steps_limit, 1) if steps_limit != float('inf') else 'Infinite',
-        # <<< NEW: everything below documents how the number was produced and i added it for more clarifications.
-        'Chaotic_Threshold_LLE': LLE_CHAOS_THRESHOLD,  
-        'Beta': round(BETA, 6),
-        'm0_inner_slope': round(M0, 6),
-        'm1_outer_slope': round(M1, 6),
-        'Averaging_Horizon_T_max': T_MAX,
-        'Burn_In_Time': T_BURN,
-        'Renorm_Step_DT': DT,
-        'Initial_Separation_d0': D0,
-        'Integrator_rtol': RTOL,
-        'Integrator_atol': ATOL,
-        'Method': 'Benettin two-trajectory (largest exponent only)',
-        'Snapshot_Points': N_CONTEXT,
-        'Snapshot_Spacing_DT': DT,
-        'Decimal_Places': DECIMAL_PLACES,
-        'Integer_Scale_Factor': INT_SCALE,
+        lyapunov_time = np.nan
+        steps_per_lyapunov_time = np.nan
+        classification = (
+            "Not above selected threshold; periodicity not established"
+        )
+
+    metrics = [{
+        "Proposed_Regime": name,
+        "Alpha": alpha,
+        "Beta": BETA,
+        "m0_inner_slope": M0,
+        "m1_outer_slope": M1,
+        "Largest_Lyapunov_Exponent_per_time_unit": lle,
+        "Lyapunov_Time_SystemUnits": lyapunov_time,
+        "Steps_Per_Lyapunov_Time": steps_per_lyapunov_time,
+        "LLE_Classification": classification,
+        "Chaotic_Threshold_LLE": LLE_CHAOS_THRESHOLD,
+        "Burn_In_Time": T_BURN,
+        "LLE_Averaging_Time": T_MAX,
+        "Sampling_Interval": DT,
+        "Renormalization_Interval": DT,
+        "Initial_Separation": D0,
+        "Integrator": "DOP853",
+        "Integrator_rtol": RTOL,
+        "Integrator_atol": ATOL,
+        "Initial_X": INIT_STATE[0],
+        "Initial_Y": INIT_STATE[1],
+        "Initial_Z": INIT_STATE[2],
+        "Total_Saved_Points": N_TOTAL,
+        "History_Points": N_CONTEXT,
+        "Forecast_Points": N_FORECAST,
+        "Integer_Scale_Factor": INT_SCALE,
+        "Original_Unit_Rounding_Increment": 1 / INT_SCALE,
+        "Reference_First_Point_Index": N_CONTEXT + 1,
+        "Reference_Last_Point_Index": N_TOTAL,
     }]
-    pd.DataFrame(metrics_data).to_csv(f'chua_lyapunov_metrics_{name}.csv', index=False)
- 
-    df_prompt = pd.DataFrame(prompt_data, columns=['X', 'Y', 'Z'])
- 
-    # File B: Raw decimal format (DECIMAL_PLACES decimals). Kept as bare X,Y,Z so it is prompt-ready n easy for me.
-    df_prompt.round(DECIMAL_PLACES).to_csv(f'chua_prompt_snapshot_decimal_{name}.csv', index=False)
- 
-    # File C: Scaled integer format (value * INT_SCALE, rounded). Kept as bare X,Y,Z.
-    np.round(df_prompt * INT_SCALE).astype(int).to_csv(f'chua_prompt_snapshot_integer_{name}.csv', index=False)
- 
-print("\nExecution complete. All isolated data sheets and dual prompt files written successfully.")
+
+    pd.DataFrame(metrics).to_csv(
+        regime_dir / "lyapunov_metrics.csv",
+        index=False,
+    )
+
+    print(f"Largest Lyapunov exponent: {lle:+.6f}")
+    print(f"Files saved in: {regime_dir.resolve()}")
+
+    print("\nCOPY THIS COMPLETE PROMPT INTO THE LLM:\n")
+    print(complete_prompt)
+
+
+print("\nFinished. All three regimes have been exported.")
